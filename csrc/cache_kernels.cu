@@ -35,6 +35,64 @@ void swap_blocks(torch::Tensor& src, torch::Tensor& dst,
                  const torch::Tensor& block_mapping) {
   torch::Device src_device = src.device();
   torch::Device dst_device = dst.device();
+  // NOTE(youkaichao): keep in mind that `block_mapping` should be
+  // a cpu tensor, otherwise every `item` call will require a gpu-cpu
+  // synchronization.
+  TORCH_CHECK(block_mapping.device().is_cpu(), "block_mapping must be on CPU");
+
+  char* src_base_ptr = static_cast<char*>(src.data_ptr());
+  char* dst_base_ptr = static_cast<char*>(dst.data_ptr());
+
+  const at::cuda::OptionalCUDAGuard device_guard(
+      src_device.is_cuda() ? src_device : dst_device);
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+  const int64_t num_blocks = block_mapping.size(0);
+
+  std::vector<void*> src_ptrs(num_blocks);
+  std::vector<void*> dst_ptrs(num_blocks);
+  std::vector<size_t> sizes(num_blocks, static_cast<size_t>(block_size_in_bytes));
+
+  const int64_t* mapping = block_mapping.data_ptr<int64_t>();
+  for (size_t i = 0; i < num_blocks; i++) {
+    int64_t src_block_number = mapping[i * 2];
+    int64_t dst_block_number = mapping[i * 2 + 1];
+    int64_t src_offset = src_block_number * block_size_in_bytes;
+    int64_t dst_offset = dst_block_number * block_size_in_bytes;
+
+    src_ptrs[i] = static_cast<void*>(src_base_ptr + src_offset);
+    dst_ptrs[i] = static_cast<void*>(dst_base_ptr + dst_offset);
+  }
+
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12080)
+  // Use cudaMemcpyBatchAsync (CUDA >= 12.8) to batch many small copies into a
+  // single API call.
+
+  cudaMemcpyAttributes attr{};
+  attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+  attr.flags = cudaMemcpyFlagDefault;
+
+#if CUDA_VERSION >= 13000
+
+  AT_CUDA_CHECK(
+      cudaMemcpyBatchAsync(dst_ptrs.data(), src_ptrs.data(), sizes.data(),
+                           static_cast<size_t>(num_blocks), attr, stream));
+
+#else  // CUDA 12.8 <= CUDA_VERSION < 13.0
+
+  size_t fail_idx = static_cast<size_t>(num_blocks);
+
+  AT_CUDA_CHECK(cudaMemcpyBatchAsync(
+      dst_ptrs.data(), src_ptrs.data(), sizes.data(),
+      static_cast<size_t>(num_blocks), attr, &fail_idx, stream));
+
+  if (fail_idx != static_cast<size_t>(num_blocks)) {
+      TORCH_CHECK(false, "cudaMemcpyBatchAsync failed at index ", fail_idx);
+  }
+
+#endif  // CUDA_VERSION >= 13000
+
+#else
   cudaMemcpyKind memcpy_type;
   if (src_device.is_cuda() && dst_device.is_cuda()) {
     TORCH_CHECK(src_device.index() == dst_device.index(),
@@ -48,27 +106,12 @@ void swap_blocks(torch::Tensor& src, torch::Tensor& dst,
     TORCH_CHECK(false, "Invalid device combination");
   }
 
-  // NOTE(youkaichao): keep in mind that `block_mapping` should be
-  // a cpu tensor, otherwise every `item` call will require a gpu-cpu
-  // synchronization.
-  TORCH_CHECK(block_mapping.device().is_cpu(), "block_mapping must be on CPU");
-
-  char* src_ptr = static_cast<char*>(src.data_ptr());
-  char* dst_ptr = static_cast<char*>(dst.data_ptr());
-
-  const at::cuda::OptionalCUDAGuard device_guard(
-      src_device.is_cuda() ? src_device : dst_device);
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   // NOTE(woosuk): This can be slow if the number of blocks is large.
-  const int64_t num_blocks = block_mapping.size(0);
   for (size_t i = 0; i < num_blocks; i++) {
-    int64_t src_block_number = block_mapping[i][0].item<int64_t>();
-    int64_t dst_block_number = block_mapping[i][1].item<int64_t>();
-    int64_t src_offset = src_block_number * block_size_in_bytes;
-    int64_t dst_offset = dst_block_number * block_size_in_bytes;
-    cudaMemcpyAsync(dst_ptr + dst_offset, src_ptr + src_offset,
-                    block_size_in_bytes, memcpy_type, stream);
+    AT_CUDA_CHECK(cudaMemcpyAsync(dst_ptrs[i], src_ptrs[i], sizes[i],
+                                  memcpy_type, stream));
   }
+#endif
 }
 
 namespace vllm {
